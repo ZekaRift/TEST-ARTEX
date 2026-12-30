@@ -1036,8 +1036,9 @@ func copyCommandOperands(prog string, rest []callWord) []string {
 				// never a filename.
 				i++
 			}
-		case len(tok) > 1 && (tok[0] == '-' || tok[0] == '+'):
-			// Obsolete count forms (head -1, tail +2)
+		case len(tok) > 1 && (tok[0] == '-' || (prog == "tail" && tok[0] == '+')):
+			// Obsolete count forms (head -1, tail +2; the
+			// plus form is tail only, head +2 names a file)
 			// and flag bundles carry no separate
 			// operand. A value-taking letter consumes
 			// the rest of its bundle, or the next word

@@ -2284,7 +2284,7 @@ func convertedReadingAction(r wrappedCommand, depth int, ctx shellClassifyContex
 		inv := parseInterpreterInvocation(prog, r.rest)
 		stdinScript = (inv.stdinScript || inv.loopStdin) && !inv.exits && !inv.hasCode
 	}
-	if stdinScript && (ctx.stdinText != "" || ctx.stdinPossibleText != "") {
+	if stdinScript {
 		scriptCtx := shellClassifyContext{
 			conditional: ctx.conditional, budget: budget,
 		}
@@ -2322,12 +2322,22 @@ func convertedReadingAction(r wrappedCommand, depth int, ctx shellClassifyContex
 		}
 		if ctx.files.textOverflow() {
 			// Capped script text is uninspected past the
-			// cap: keep the hosts its full contents
-			// named and fail closed as a possible
-			// mutation, since this verdict carries no
-			// separate incomplete flag.
+			// cap, and a record whose budget ran out
+			// before it was printed keeps its hosts with
+			// no text at all: keep the hosts its full
+			// contents named and fail closed as a
+			// possible mutation, since this verdict
+			// carries no separate incomplete flag.
 			hosts = append(hosts, ctx.stdinHosts...)
 			hosts = append(hosts, ctx.stdinPossibleHosts...)
+			for _, name := range ctx.stdinVars {
+				vars[name] = true
+			}
+			for _, name := range ctx.stdinPossibleVars {
+				vars[name] = true
+			}
+			inputExternalVars = append(inputExternalVars, ctx.stdinExternalVars...)
+			inputExternalVars = append(inputExternalVars, ctx.stdinPossibleExternalVars...)
 			mutating = true
 		}
 	}
@@ -4338,10 +4348,12 @@ func printWordText(w callWord) string {
 
 // decodePrintEscapes interprets the backslash escapes echo -e,
 // printf formats and printf %b arguments carry. An escape neither
-// command defines keeps its backslash, as echo -e leaves it.
-func decodePrintEscapes(s string) string {
+// command defines keeps its backslash, as echo -e leaves it. A \c
+// stops output for the whole invocation, not just this string, so
+// terminated reports it and the caller prints nothing further.
+func decodePrintEscapes(s string) (string, bool) {
 	if !strings.ContainsRune(s, '\\') {
-		return s
+		return s, false
 	}
 	var sb strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -4357,7 +4369,7 @@ func decodePrintEscapes(s string) string {
 			sb.WriteByte('\b')
 		case 'c':
 			// echo -e and printf %b stop output here.
-			return sb.String()
+			return sb.String(), true
 		case 'e', 'E':
 			sb.WriteByte(0x1b)
 		case 'f':
@@ -4399,7 +4411,7 @@ func decodePrintEscapes(s string) string {
 			sb.WriteByte(s[i])
 		}
 	}
-	return sb.String()
+	return sb.String(), false
 }
 
 func hexDigit(c byte) (int, bool) {
@@ -4423,7 +4435,14 @@ func hexDigit(c byte) (int, bool) {
 // consumer classification reads. printf formats are reused while
 // arguments remain, %b interprets escapes in its argument, and a
 // conversion with no argument left prints its empty or zero form.
-func printedStdout(prog string, rest []callWord) string {
+// Field-width padding is constructed only up to the retained-text
+// cap: a width like %16777216s must not allocate its full padding
+// before the retained copy is capped, so padding past the cap is
+// dropped, the budget records the overflow, and the text after the
+// padding still prints so its hosts are read. A nil budget bounds
+// the padding the same way without recording overflow, for a print
+// whose output no consumer retains.
+func printedStdout(prog string, rest []callWord, budget *retainedTextBudget) string {
 	if prog == "echo" {
 		noNewline, escapes := false, false
 		i := 0
@@ -4460,7 +4479,13 @@ func printedStdout(prog string, rest []callWord) string {
 		}
 		out := strings.Join(parts, " ")
 		if escapes {
-			out = decodePrintEscapes(out)
+			decoded, terminated := decodePrintEscapes(out)
+			if terminated {
+				// \c stops echo here, trailing
+				// newline included.
+				return decoded
+			}
+			out = decoded
 		}
 		if !noNewline {
 			out += "\n"
@@ -4494,7 +4519,11 @@ func printedStdout(prog string, rest []callWord) string {
 				for j < len(format) && format[j] != '%' {
 					j++
 				}
-				sb.WriteString(decodePrintEscapes(format[i:j]))
+				decoded, terminated := decodePrintEscapes(format[i:j])
+				sb.WriteString(decoded)
+				if terminated {
+					return sb.String()
+				}
 				i = j - 1
 				continue
 			}
@@ -4556,7 +4585,21 @@ func printedStdout(prog string, rest []callWord) string {
 				next++
 				consumed++
 			}
-			sb.WriteString(formatPrintArg(conv, arg, width, precision))
+			rendered, terminated := formatPrintArg(conv, arg, precision)
+			if w, err := strconv.Atoi(width); err == nil && len(rendered) < w {
+				pad := w - len(rendered)
+				if room := maxRetainedTextBytes - sb.Len() - len(rendered); pad > room {
+					pad = max(room, 0)
+					if budget != nil {
+						budget.overflow = true
+					}
+				}
+				sb.WriteString(strings.Repeat(" ", pad))
+			}
+			sb.WriteString(rendered)
+			if terminated {
+				return sb.String()
+			}
 			i = j
 		}
 		if next >= len(operands) {
@@ -4574,22 +4617,23 @@ func printedStdout(prog string, rest []callWord) string {
 	return sb.String()
 }
 
-// formatPrintArg renders one printf conversion. String forms keep
+// formatPrintArg renders one printf conversion, without its
+// field-width padding, which the caller bounds. String forms keep
 // the argument text a script or request consumer reads; numeric
 // forms render the number when the argument is one, and the zero
 // form printf prints for a missing or non-numeric argument.
-func formatPrintArg(conv byte, arg, width, precision string) string {
+// terminated reports a %b argument whose \c stops the whole
+// printf invocation after this conversion.
+func formatPrintArg(conv byte, arg, precision string) (string, bool) {
 	var out string
+	terminated := false
 	switch conv {
 	case 's':
 		out = arg
-		if p, err := strconv.Atoi(precision); err == nil && p >= 0 && len(out) > p {
-			out = out[:p]
-		}
 	case 'b':
-		out = decodePrintEscapes(arg)
+		out, terminated = decodePrintEscapes(arg)
 	case 'q':
-		out = arg
+		out = shellQuotePrintArg(arg)
 	case 'c':
 		if arg != "" {
 			out = arg[:1]
@@ -4613,10 +4657,73 @@ func formatPrintArg(conv byte, arg, width, precision string) string {
 		// no request text is invented.
 		out = "%" + string(conv)
 	}
-	if w, err := strconv.Atoi(width); err == nil && len(out) < w {
-		out = strings.Repeat(" ", w-len(out)) + out
+	switch conv {
+	case 's', 'b', 'q':
+		if p, err := strconv.Atoi(precision); err == nil && p >= 0 && len(out) > p {
+			out = out[:p]
+		}
 	}
-	return out
+	return out, terminated
+}
+
+// shellQuotePrintArg renders a printf %q argument as the shell
+// quotes it: one word that re-reads as the argument itself, so a
+// printed command line fed to a shell runs no command the quoting
+// folded into a single word. Safe words print as they are, other
+// printable text backslash-escapes each unsafe byte, and control
+// or non-ASCII bytes take the $'...' form printf uses for them.
+func shellQuotePrintArg(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	for i := 0; i < len(arg); i++ {
+		if arg[i] < 0x20 || arg[i] >= 0x7f {
+			var sb strings.Builder
+			sb.WriteString("$'")
+			for j := 0; j < len(arg); j++ {
+				switch arg[j] {
+				case '\\':
+					sb.WriteString(`\\`)
+				case '\'':
+					sb.WriteString(`\'`)
+				case '\a':
+					sb.WriteString(`\a`)
+				case '\b':
+					sb.WriteString(`\b`)
+				case '\f':
+					sb.WriteString(`\f`)
+				case '\n':
+					sb.WriteString(`\n`)
+				case '\r':
+					sb.WriteString(`\r`)
+				case '\t':
+					sb.WriteString(`\t`)
+				case '\v':
+					sb.WriteString(`\v`)
+				default:
+					if arg[j] < 0x20 || arg[j] >= 0x7f {
+						fmt.Fprintf(&sb, `\%03o`, arg[j])
+					} else {
+						sb.WriteByte(arg[j])
+					}
+				}
+			}
+			sb.WriteByte('\'')
+			return sb.String()
+		}
+	}
+	var sb strings.Builder
+	for i := 0; i < len(arg); i++ {
+		c := arg[i]
+		safe := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.IndexByte("-_./:=+@%", c) >= 0 ||
+			(c == '#' || c == '~') && i > 0
+		if !safe {
+			sb.WriteByte('\\')
+		}
+		sb.WriteByte(c)
+	}
+	return sb.String()
 }
 
 // renderWordSubst renders a word with subst in place of each command or process
@@ -7879,7 +7986,12 @@ func classifyShellCommandCtx(cmd string, depth int, ctx shellClassifyContext) (h
 			// format never prints names no host, and a
 			// host the format assembles from parts is
 			// still found whole.
-			printedOutput := printedStdout(prog, rest)
+			dest, truncated := statementStdout(stmt)
+			var printBudget *retainedTextBudget
+			if dest.file != "" || dest.pipe {
+				printBudget = printedFiles.budget()
+			}
+			printedOutput := printedStdout(prog, rest, printBudget)
 			var fileHosts []string
 			extractHostsFromText(printedOutput, func(h string) { fileHosts = append(fileHosts, h) })
 			printVars := collectParamRefs(call.Args...)
@@ -7893,7 +8005,6 @@ func classifyShellCommandCtx(cmd string, depth int, ctx shellClassifyContext) (h
 			// the print ran. When descriptor 1 still points
 			// at the pipe, the printed text is the upstream
 			// contents for the next pipeline stage.
-			dest, truncated := statementStdout(stmt)
 			conditional := stmtMayNotRun(stmt)
 			if dest.file != "" || dest.pipe {
 				// Retained printed text is bounded
