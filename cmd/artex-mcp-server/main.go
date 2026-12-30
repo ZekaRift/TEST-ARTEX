@@ -48,6 +48,15 @@ var validFindingStatuses = []string{
 	"risk_accepted",
 }
 
+// validTaskControlActions mirrors server.TaskControlActions without importing the
+// server package into the standalone MCP stdio binary. Parity is enforced by
+// TestValidTaskControlActionsMatchServer.
+var validTaskControlActions = []string{
+	"pause",
+	"resume",
+	"resume_planning",
+}
+
 type apiClient struct {
 	baseURL string
 	token   string
@@ -250,6 +259,19 @@ func newMCPServer(client *apiClient) *mcpServer {
 				Annotations: wr,
 			},
 			{
+				Name:        "artex_control_task",
+				Description: "Control a task's execution state (POST /api/tasks/{id}/control). 'pause' pauses autonomous execution (planner and workers) and cancels any active task chat turn; 'resume' resumes a paused task (or revives a done task with a reopened goal, queuing it if concurrency or readiness holds it) and attempts a best-effort planner recovery-state reset; 'resume_planning' attempts a best-effort planner recovery-state reset on a running or queued task (or performs a full resume if paused or done with a reopened goal). Recovery-state resets (ResetPlanningProgress) are best-effort: failures are logged server-side while the control endpoint still returns HTTP 200. Preserves the task's existing turbo and target-gate policies without auto-approving pending prompts; returns HTTP 404 for an unknown task or HTTP 409 for invalid state transitions or in-flight deletion.",
+				InputSchema: obj(map[string]any{
+					"task_id": str("numeric task ID"),
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        slices.Clone(validTaskControlActions),
+						"description": "task control action ('pause', 'resume', or 'resume_planning')",
+					},
+				}, "task_id", "action"),
+				Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true},
+			},
+			{
 				Name:        "artex_list_findings",
 				Description: "List vulnerability findings, optionally filtered to a single task_id.",
 				InputSchema: obj(map[string]any{"task_id": str("optional numeric task ID filter")}),
@@ -356,6 +378,13 @@ func normalizeCompanyIDs(ids []int64) ([]int64, error) {
 func validateFindingStatus(raw string) (string, error) {
 	if !slices.Contains(validFindingStatuses, raw) {
 		return "", fmt.Errorf("invalid status: must be one of %s", strings.Join(validFindingStatuses, ", "))
+	}
+	return raw, nil
+}
+
+func validateTaskControlAction(raw string) (string, error) {
+	if !slices.Contains(validTaskControlActions, raw) {
+		return "", fmt.Errorf("invalid action: must be one of %s", strings.Join(validTaskControlActions, ", "))
 	}
 	return raw, nil
 }
@@ -499,6 +528,31 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			payload["coverage_profile"] = p
 		}
 		return s.client.do(ctx, http.MethodPost, "/api/tasks", payload)
+	case "artex_control_task":
+		var a struct {
+			TaskID *string `json:"task_id"`
+			Action *string `json:"action"`
+		}
+		if err := decodeStrictObjectArgs(rawArgs, &a, "task_id", "action"); err != nil {
+			return "", err
+		}
+		if a.TaskID == nil {
+			return "", errors.New("invalid task_id: must be a positive integer")
+		}
+		id, err := validateNumericID(*a.TaskID, "task_id")
+		if err != nil {
+			return "", err
+		}
+		if a.Action == nil {
+			return "", fmt.Errorf("invalid action: must be one of %s", strings.Join(validTaskControlActions, ", "))
+		}
+		action, err := validateTaskControlAction(*a.Action)
+		if err != nil {
+			return "", err
+		}
+		return s.client.doComplete(ctx, http.MethodPost, "/api/tasks/"+id+"/control", map[string]any{
+			"action": action,
+		})
 	case "artex_list_findings":
 		var a struct {
 			TaskID string `json:"task_id"`
