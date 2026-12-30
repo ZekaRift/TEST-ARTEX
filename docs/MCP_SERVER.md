@@ -32,10 +32,10 @@ go build -trimpath -o artex-mcp-server ./cmd/artex-mcp-server
 `artex_control_task` calls `POST /api/tasks/{id}/control` with `{"action": "<value>"}` using the operator Bearer token. Accepted actions match the single-task control endpoint (`pause`, `resume`, `resume_planning`):
 
 - `pause`: pauses autonomous execution (planner and workers) and cancels any active task chat turn (`HTTP 409` if already paused or terminal, except when retrying an incomplete local process cleanup).
-- `resume`: resumes a paused task (or revives a `done` task whose goal was reopened after completion, queuing it if concurrency or sandbox readiness holds it) and clears planner recovery state.
-- `resume_planning`: clears planner recovery state on a running or queued task (or performs a full `resume` if the task is paused or `done` with a reopened goal).
+- `resume`: resumes a paused task (or revives a `done` task whose goal was reopened after completion, queuing it if concurrency or sandbox readiness holds it) and attempts a best-effort planner recovery-state reset.
+- `resume_planning`: attempts a best-effort planner recovery-state reset on a running or queued task (or performs a full `resume` if the task is paused or `done` with a reopened goal).
 
-Existing `turbo` and target-gate policies are preserved; pending approval prompts are never auto-approved. An unknown `task_id` returns `HTTP 404` and invalid state transitions or in-flight task deletion return `HTTP 409`. Explicit non-object arguments (including `null`), duplicate or case-variant field names, trailing JSON, and unknown fields are rejected client-side before sending a request, and responses exceeding the 512 KiB cap return `isError: true`.
+Clearing planner recovery state via `Engine.ResumePlanning` (`ResetPlanningProgress`) is best-effort: failures are logged server-side while `POST /api/tasks/{id}/control` still returns `HTTP 200`. Existing `turbo` and target-gate policies are preserved; pending approval prompts are never auto-approved. An unknown `task_id` returns `HTTP 404` and invalid state transitions or in-flight task deletion return `HTTP 409`. Explicit non-object arguments (including `null`), duplicate or case-variant field names, trailing JSON, and unknown fields are rejected client-side before sending a request, and responses exceeding the 512 KiB cap return `isError: true`.
 
 ### Finding Retests (`artex_list_finding_retests`, `artex_list_active_retests`)
 
