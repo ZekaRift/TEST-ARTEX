@@ -374,7 +374,8 @@ func shellWordAt(words []callWord, i int) (word string, expands bool, next int) 
 				quote, ansi = v[k], v[k] == '\''
 			case cut:
 			default:
-				if (c == '$' || c == '`') && quote != '\'' {
+				if quote != '\'' && (c == '`' ||
+					(c == '$' && k+1 < len(v) && dollarExpansionStart(v[k+1]))) {
 					expands = true
 				}
 				sb.WriteByte(c)
@@ -391,6 +392,21 @@ func shellWordAt(words []callWord, i int) (word string, expands bool, next int) 
 		}
 	}
 	return sb.String(), expands, i
+}
+
+// dollarExpansionStart reports whether the byte after a $ makes it an
+// expansion: a name, a positional or special parameter ($0 to $9, $@,
+// $*, $#, $?, $-, $$, $!), a braced or command form (${, $(), or the
+// legacy arithmetic form ($[expr], which bash evaluates like
+// $((expr))). Any other byte, and a $ at the end of a fragment (the
+// next character is the space that split the fragments, or the word
+// simply ends), leaves the $ literal text, as in a trailing $ or $/
+// and $. in a path.
+func dollarExpansionStart(c byte) bool {
+	return c == '_' || c == '{' || c == '(' || c == '[' ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		strings.IndexByte("@*#?-$!", c) >= 0
 }
 
 // ansiCEscape decodes the $'…' escape in s, which starts after the backslash,
@@ -762,7 +778,7 @@ func firstWordRunsHTTP(text string) bool {
 	}
 	switch prog {
 	case "find", "parallel", "tmux", "bwrap", "su", "runuser", "script",
-		"sg", "watch", "ssh", "gdb", "make", "adb", "xargs":
+		"sg", "watch", "ssh", "gdb", "make", "adb", "xargs", "capsh":
 		return true
 	}
 	return false
