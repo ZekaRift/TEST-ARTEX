@@ -394,3 +394,295 @@ func TestNewSSERespectsHandshakeContext(t *testing.T) {
 		t.Fatal("NewSSE ignored handshake context deadline")
 	}
 }
+
+func TestLegacySSEMultilineDataEvent(t *testing.T) {
+	messages := make(chan string, 8)
+	srv := newLocalMCPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: endpoint\r\ndata: /message\r\n\r\n")
+			w.(http.Flusher).Flush()
+			for {
+				select {
+				case frame := <-messages:
+					fmt.Fprint(w, frame)
+					w.(http.Flusher).Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		case "/message":
+			var req rpcRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			if req.ID == 0 {
+				return
+			}
+			switch req.Method {
+			case "initialize":
+				// Pretty-printed JSON across multiple data: lines with CRLF endings
+				// and an SSE comment line inside the event.
+				messages <- fmt.Sprintf(
+					"event: message\r\n"+
+						"data: {\r\n"+
+						": keepalive\r\n"+
+						"data:   \"jsonrpc\": \"2.0\",\r\n"+
+						"data:   \"id\": %d,\r\n"+
+						"data:   \"result\": {\r\n"+
+						"data:     \"protocolVersion\": \"2024-11-05\",\r\n"+
+						"data:     \"capabilities\": {}\r\n"+
+						"data:   }\r\n"+
+						"data: }\r\n"+
+						"\r\n",
+					req.ID,
+				)
+			case "tools/call":
+				// Preceded by a multi-line server notification (ID == 0) to confirm
+				// event buffers are flushed and reset on blank-line boundaries.
+				messages <- "event: message\n" +
+					"data: {\n" +
+					"data: \"jsonrpc\": \"2.0\",\n" +
+					"data: \"method\": \"notifications/progress\"\n" +
+					"data: }\n\n" +
+					fmt.Sprintf(
+						"data:{\"jsonrpc\":\"2.0\",\n"+
+							"data: \"id\":%d,\n"+
+							"data: \"result\":{\"content\":[{\"type\":\"text\",\"text\":\"multiline-ok\"}]}}\n\n",
+						req.ID,
+					)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, err := NewSSE(ctx, "test", srv.URL+"/sse", nil, false)
+	if err != nil {
+		t.Fatalf("NewSSE with multiline initialize event failed: %v", err)
+	}
+	defer c.Close()
+
+	got, err := c.Call(ctx, "echo", map[string]any{"value": "x"})
+	if err != nil || got != "multiline-ok" {
+		t.Fatalf("Call() = %q, %v; want multiline-ok, nil", got, err)
+	}
+}
+
+func TestReadLegacySSEFlushesMultilineAtEOF(t *testing.T) {
+	ch := make(chan *rpcResponse, 1)
+	c := &Client{
+		streamDone: make(chan struct{}),
+		streamErr:  make(chan error, 1),
+		pending:    map[int]chan *rpcResponse{7: ch},
+	}
+	stream := "event: message\n" +
+		"data: {\"jsonrpc\":\"2.0\",\n" +
+		"data: \"id\":7,\n" +
+		"data: \"result\":{\"ok\":true}}"
+	c.readLegacySSE(bufio.NewReader(strings.NewReader(stream)))
+
+	select {
+	case resp := <-ch:
+		if resp == nil || resp.ID != 7 {
+			t.Fatalf("unexpected response: %+v", resp)
+		}
+	default:
+		t.Fatal("multiline event terminated by EOF was not dispatched")
+	}
+}
+
+type trackingCloser struct {
+	closed bool
+}
+
+func (t *trackingCloser) Read([]byte) (int, error) { return 0, io.EOF }
+func (t *trackingCloser) Close() error {
+	t.closed = true
+	return nil
+}
+
+func TestReadLegacySSECapsMultilinePayload(t *testing.T) {
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	body := &trackingCloser{}
+	c := &Client{
+		streamBody:   body,
+		streamCtx:    streamCtx,
+		streamCancel: streamCancel,
+		streamDone:   make(chan struct{}),
+		streamErr:    make(chan error, 1),
+		pending:      make(map[int]chan *rpcResponse),
+	}
+	chunk := strings.Repeat("a", 64*1024)
+	var b strings.Builder
+	for b.Len() <= mcpMaxRPCBytes {
+		b.WriteString("data: ")
+		b.WriteString(chunk)
+		b.WriteByte('\n')
+	}
+	b.WriteByte('\n')
+
+	c.readLegacySSE(bufio.NewReader(strings.NewReader(b.String())))
+
+	select {
+	case err := <-c.streamErr:
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("streamErr = %v, want payload size limit error", err)
+		}
+	default:
+		t.Fatal("oversize multiline SSE event did not report an error")
+	}
+	if !body.closed {
+		t.Fatal("oversize multiline SSE event left streamBody open")
+	}
+	if !errors.Is(streamCtx.Err(), context.Canceled) {
+		t.Fatalf("streamCtx.Err() = %v, want context.Canceled", streamCtx.Err())
+	}
+}
+
+func TestLegacySSEPreservesBufferedResponseWhenEOFPrecedesPostHeaders(t *testing.T) {
+	messages := make(chan string)
+	flushed := make(chan struct{}, 4)
+	closeSSE := make(chan struct{})
+	sseDone := make(chan struct{})
+	srv := newLocalMCPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sse":
+			defer close(sseDone)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: endpoint\ndata: /message\n\n")
+			w.(http.Flusher).Flush()
+			for {
+				select {
+				case frame := <-messages:
+					fmt.Fprint(w, frame)
+					w.(http.Flusher).Flush()
+					flushed <- struct{}{}
+				case <-closeSSE:
+					return
+				case <-r.Context().Done():
+					return
+				}
+			}
+		case "/message":
+			var req rpcRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			switch req.Method {
+			case "initialize":
+				w.WriteHeader(http.StatusAccepted)
+				messages <- fmt.Sprintf(
+					"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}\n\n",
+					req.ID,
+				)
+				<-flushed
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/call":
+				// Send the SSE response and immediately close the SSE stream (EOF)
+				// before writing POST HTTP headers.
+				messages <- fmt.Sprintf(
+					"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"buffered-ok\"}]}}\n\n",
+					req.ID,
+				)
+				<-flushed
+				close(closeSSE)
+				<-sseDone
+				// Hold POST headers until stream EOF cancels the POST request.
+				<-r.Context().Done()
+				return
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := NewSSE(ctx, "test", srv.URL+"/sse", nil, false)
+	if err != nil {
+		t.Fatalf("NewSSE: %v", err)
+	}
+	defer c.Close()
+
+	got, err := c.Call(ctx, "echo", map[string]any{"value": "x"})
+	if err != nil || got != "buffered-ok" {
+		t.Fatalf("Call() = %q, %v; want buffered-ok, nil", got, err)
+	}
+}
+
+func TestLegacySSEReturnsStreamErrWhenPayloadLimitPrecedesPostHeaders(t *testing.T) {
+	messages := make(chan string)
+	flushed := make(chan struct{}, 4)
+	sendOversize := make(chan struct{})
+	srv := newLocalMCPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: endpoint\ndata: /message\n\n")
+			w.(http.Flusher).Flush()
+			for {
+				select {
+				case frame := <-messages:
+					fmt.Fprint(w, frame)
+					w.(http.Flusher).Flush()
+					flushed <- struct{}{}
+				case <-sendOversize:
+					chunk := strings.Repeat("a", 64*1024)
+					for written := 0; written <= mcpMaxRPCBytes; written += len(chunk) {
+						fmt.Fprintf(w, "data: %s\n", chunk)
+					}
+					fmt.Fprint(w, "\n")
+					w.(http.Flusher).Flush()
+					return
+				case <-r.Context().Done():
+					return
+				}
+			}
+		case "/message":
+			var req rpcRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			switch req.Method {
+			case "initialize":
+				w.WriteHeader(http.StatusAccepted)
+				messages <- fmt.Sprintf(
+					"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}\n\n",
+					req.ID,
+				)
+				<-flushed
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/call":
+				close(sendOversize)
+				// Hold POST headers until the oversize SSE event cancels the POST request.
+				<-r.Context().Done()
+				return
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := NewSSE(ctx, "test", srv.URL+"/sse", nil, false)
+	if err != nil {
+		t.Fatalf("NewSSE: %v", err)
+	}
+	defer c.Close()
+
+	_, err = c.Call(ctx, "echo", map[string]any{"value": "x"})
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("Call() err = %v; want payload size limit error", err)
+	}
+}
